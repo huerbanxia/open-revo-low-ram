@@ -146,24 +146,39 @@ pub fn cancel_osd() {
 
 /// 立即卸载主面板 WebView（仅在隐藏/最小化状态执行，避免销毁正在使用的界面）
 pub fn unload_main(app: &AppHandle) {
-    let Some(win) = app.get_webview_window("main") else {
-        return;
-    };
-    if win.is_visible().unwrap_or(false) || win.is_minimized().unwrap_or(false) {
+    if app.get_webview_window("main").is_none() {
         return;
     }
 
-    // destroy 不走 WindowEvent::CloseRequested，几何位置必须在这里自己落盘，
-    // 否则重建后会丢失完整面板的位置。
-    persist_main_geometry(&win);
+    // destroy 必须在主线程（事件循环）里执行。
+    // 从后台线程直接调用只是把销毁任务投递进消息队列，窗口真正销毁与
+    // Manager::windows 表项的移除发生在事件循环处理 Destroyed 之后。
+    // 这中间存在一个窗口期：get_webview_window("main") 仍返回 Some，但原生 HWND
+    // 已经失效，此时用户点托盘 → show()/focus() 全部静默失败（"点托盘没反应"）。
+    // 放到主线程执行可以把这段窗口期压到最短，并让 cleanup 紧随其后。
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(win) = app_clone.get_webview_window("main") else {
+            return;
+        };
+        // 排队期间用户可能又把面板唤起来了，二次确认后再销毁
+        if win.is_visible().unwrap_or(false) || win.is_minimized().unwrap_or(false) {
+            crate::log_info!("LOWRAM", "Idle unload skipped: 'main' became visible before destroy");
+            return;
+        }
 
-    crate::log_info!(
-        "LOWRAM",
-        "Idle unload: destroying hidden 'main' webview to release Chromium processes (tray/hotkeys/EC keep running in Rust)"
-    );
-    if let Err(e) = win.destroy() {
-        crate::log_error!("LOWRAM", "Failed to destroy 'main' webview: {}", e);
-    }
+        // destroy 不走 WindowEvent::CloseRequested，几何位置必须在这里自己落盘，
+        // 否则重建后会丢失完整面板的位置。
+        persist_main_geometry(&win);
+
+        crate::log_info!(
+            "LOWRAM",
+            "Idle unload: destroying hidden 'main' webview to release Chromium processes (tray/hotkeys/EC keep running in Rust)"
+        );
+        if let Err(e) = win.destroy() {
+            crate::log_error!("LOWRAM", "Failed to destroy 'main' webview: {}", e);
+        }
+    });
 }
 
 /// 与 CloseRequested 分支保持同一套几何持久化口径

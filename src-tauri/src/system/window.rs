@@ -224,40 +224,31 @@ pub fn restore_and_sync_window(window: &WebviewWindow) {
     if window.label() == "main" {
         crate::system::telemetry::set_main_window_visible(true);
     }
-    let show_res = window.show();
-    let unmin_res = window.unminimize();
-    let top_res = window.set_always_on_top(true);
-    let focus_res = window.set_focus();
+    // 原生层的实际呈现/兜底重试由 present_window_native 负责（它会重新取一次真实结果做日志）
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_always_on_top(true);
+    let _ = window.set_focus();
     let _ = window.set_skip_taskbar(false);
 
     #[cfg(windows)]
-    unsafe {
-        use windows::Win32::Foundation::RECT;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            AllowSetForegroundWindow, GetWindowRect, IsWindow, IsWindowVisible, SetForegroundWindow,
-            ShowWindow, ASFW_ANY, SW_RESTORE, SW_SHOW,
-        };
-
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-
-        if let Ok(hwnd) = window.hwnd() {
-            let win_hwnd = windows::Win32::Foundation::HWND(hwnd.0 as _);
-            let is_win = IsWindow(win_hwnd).as_bool();
-            let is_vis = IsWindowVisible(win_hwnd).as_bool();
-            let mut rect = RECT::default();
-            let _ = GetWindowRect(win_hwnd, &mut rect);
-            crate::log_info!(
-                "WINDOW",
-                "Win32 HWND: 0x{:X}, IsWindow={}, IsVisible={}, Rect=[{},{},{},{}], show_res={:?}, unmin_res={:?}, top_res={:?}, focus_res={:?}",
-                hwnd.0 as usize, is_win, is_vis, rect.left, rect.top, rect.right, rect.bottom,
-                show_res, unmin_res, top_res, focus_res
-            );
-
-            let _ = ShowWindow(win_hwnd, SW_RESTORE);
-            let _ = ShowWindow(win_hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(win_hwnd);
-        } else {
-            crate::log_error!("WINDOW", "Failed to retrieve HWND from WebviewWindow!");
+    {
+        // HWND 取不到 = 窗口还在 WebView2 attach 过程中（典型场景：idle_unload destroy 后
+        // 立刻点托盘重建）。旧实现在这里打一条 ERROR 就放弃，用户端表现为"点了完全没反应"。
+        // 现在先短轮询等待，再退化为 350ms 后的后台补刀；两次都失败才认为真的唤不出来。
+        if !present_window_native(window) {
+            let win_clone = window.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                if !present_window_native(&win_clone) {
+                    crate::log_error!(
+                        "WINDOW",
+                        "Main window still has no valid HWND after retry; UI may be unreachable until next launch"
+                    );
+                } else {
+                    crate::log_info!("WINDOW", "Deferred HWND retry succeeded; main window presented");
+                }
+            });
         }
     }
 
@@ -269,6 +260,62 @@ pub fn restore_and_sync_window(window: &WebviewWindow) {
         std::thread::sleep(std::time::Duration::from_millis(300));
         let _ = win_clone.set_always_on_top(false);
     });
+}
+
+/// 在 Win32 层把窗口真正推到前台。返回 false 表示 HWND 尚未就绪（例如 WebView2 刚重建），
+/// 调用方应安排重试，而不是直接放弃。
+#[cfg(windows)]
+fn present_window_native(window: &WebviewWindow) -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, GetWindowRect, IsWindow, IsWindowVisible, SetForegroundWindow,
+        ShowWindow, ASFW_ANY, SW_RESTORE, SW_SHOW,
+    };
+
+    // WebView2 attach 是异步的，刚重建的窗口在头几十毫秒内 hwnd() 会返回 Err
+    let mut resolved = None;
+    for attempt in 0..6 {
+        if let Ok(h) = window.hwnd() {
+            resolved = Some(h);
+            break;
+        }
+        if attempt < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+
+    let Some(hwnd) = resolved else {
+        crate::log_error!("WINDOW", "Failed to retrieve HWND from WebviewWindow!");
+        return false;
+    };
+
+    // 重试路径下窗口可能又被打回隐藏态，这里补一次展示（幂等，不碰 always_on_top，
+    // 避免和 restore 里 300ms 后的降顶逻辑打架）
+    let show_res = window.show();
+    let unmin_res = window.unminimize();
+    let focus_res = window.set_focus();
+
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+
+        let win_hwnd = windows::Win32::Foundation::HWND(hwnd.0 as _);
+        let is_win = IsWindow(win_hwnd).as_bool();
+        let is_vis = IsWindowVisible(win_hwnd).as_bool();
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(win_hwnd, &mut rect);
+        crate::log_info!(
+            "WINDOW",
+            "Win32 HWND: 0x{:X}, IsWindow={}, IsVisible={}, Rect=[{},{},{},{}], show_res={:?}, unmin_res={:?}, focus_res={:?}",
+            hwnd.0 as usize, is_win, is_vis, rect.left, rect.top, rect.right, rect.bottom,
+            show_res, unmin_res, focus_res
+        );
+
+        let _ = ShowWindow(win_hwnd, SW_RESTORE);
+        let _ = ShowWindow(win_hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(win_hwnd);
+    }
+
+    true
 }
 
 /// Checks whether the window is currently in expanded full panel mode.
@@ -316,7 +363,45 @@ pub fn switch_to_mini_drawer(app: &tauri::AppHandle) {
 /// 保证托盘、热键、单实例唤醒等所有既有入口都能无感恢复面板。
 pub fn ensure_window_alive(app: &tauri::AppHandle) -> Option<WebviewWindow> {
     if let Some(win) = app.get_webview_window("main") {
-        return Some(win);
+        // 僵尸窗口探测（2026-11-25 修复"重启后双击托盘唤不出界面"）：
+        // idle_unload 会 destroy 主窗口，Manager 的 windows 表项要等事件循环处理完
+        // Destroyed 才移除。这中间 get_webview_window 仍返回 Some，但原生 HWND 已经没了，
+        // show()/unminimize()/set_focus() 全部静默失败 —— 旧实现直接 return Some(win)，
+        // 于是用户怎么点托盘都没反应，只能重启进程。
+        //
+        // hwnd() 是纯只读查询，开销可忽略。失败时先短暂轮询（WebView2 首次 attach 有延迟，
+        // 避免误杀刚重建的窗口），仍拿不到就判定为僵尸，清掉后重建。
+        if win.hwnd().is_ok() {
+            return Some(win);
+        }
+
+        let mut recovered = false;
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if win.hwnd().is_ok() {
+                recovered = true;
+                break;
+            }
+        }
+        if recovered {
+            return Some(win);
+        }
+
+        crate::log_warn!("WINDOW", "Stale 'main' webview detected (HWND already destroyed). Purging and rebuilding...");
+        let _ = win.destroy();
+        // 等事件循环把 label 释放掉，否则同名 build 会因 label 冲突直接失败。
+        // 上限 200ms：托盘回调跑在主线程，轮询过久会把整个消息循环卡住，
+        // 反而让 Destroyed 清理事件永远排不上队。清不掉就放弃本次，交给下一次点击。
+        for _ in 0..20 {
+            if app.get_webview_window("main").is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if app.get_webview_window("main").is_some() {
+            crate::log_error!("WINDOW", "Stale 'main' webview could not be purged; deferring rebuild to next request");
+            return None;
+        }
     }
 
     crate::system::idle_unload::cancel_main();

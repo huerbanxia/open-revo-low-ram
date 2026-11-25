@@ -39,6 +39,20 @@ static LAST_CAPS_PRESS: Mutex<Option<Instant>> = Mutex::new(None);
 static LAST_NUM_PRESS: Mutex<Option<Instant>> = Mutex::new(None);
 static LAST_SCROLL_PRESS: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// 通用快捷键总线的 keydown 边沿去重状态：(触发过的 VK, 触发时刻)。
+///
+/// 背景：按住任意键不放时 Windows 会以 ~30ms 间隔持续投递 WM_KEYDOWN（typematic 自动重复）。
+/// 快捷键匹配挂在 keydown 上且没有独立去重，导致一次长按 `Ctrl+Shift+F` 能把强冷
+/// 来回复位几十次（风扇转速剧烈抖动）。Caps/Num/Scroll 各自已有 *_PHYSICALLY_DOWN 去重，
+/// 这里是通用总线漏掉的那一环。
+///
+/// 记录"上一次真正触发匹配的键"，在该键 keyup 之前不再重复触发；
+/// 同时带 1200ms 超时兜底，防止 keyup 事件丢失（切窗口/锁屏）后该键被永久卡死。
+static SHORTCUT_HELD: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
+
+/// 自动重复判定窗口：同一 VK 在此时间内连续 keydown 视为长按重复，不重复触发
+const SHORTCUT_AUTO_REPEAT_WINDOW: std::time::Duration = std::time::Duration::from_millis(1200);
+
 /// Query true live lock key toggle state safely without AttachThreadInput deadlocks
 unsafe fn query_hardware_lock_state(vk: u16) -> bool {
     (GetKeyState(vk as i32) & 1) != 0
@@ -91,15 +105,32 @@ unsafe extern "system" fn low_level_keyboard_proc(
             crate::driver::streamer::tracker::push_interactive_key_event(vk as i32);
 
             // 0.1 Universal Shortcut Bus (Route 2: Hardware & System Shortcut Dispatch)
+            //      注意：这里只处理 keydown 首次按下，长按产生的 typematic 重复必须挡掉。
             if let Some(app) = APP_HANDLE.get() {
-                let is_ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                let is_alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-                let is_shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                let is_win = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
-                    || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+                let is_auto_repeat = {
+                    let held = SHORTCUT_HELD.lock();
+                    match *held {
+                        Some((held_vk, at)) => {
+                            held_vk == vk as u32 && at.elapsed() < SHORTCUT_AUTO_REPEAT_WINDOW
+                        }
+                        None => false,
+                    }
+                };
 
-                if crate::system::shortcuts::check_match_and_trigger(app, vk, is_ctrl, is_alt, is_shift, is_win) {
-                    return LRESULT(1);
+                if !is_auto_repeat {
+                    let is_ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                    let is_alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                    let is_shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                    let is_win = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+
+                    if crate::system::shortcuts::check_match_and_trigger(app, vk, is_ctrl, is_alt, is_shift, is_win) {
+                        // 只有真正命中快捷键才记录，避免普通按键污染去重状态
+                        *SHORTCUT_HELD.lock() = Some((vk as u32, Instant::now()));
+                        return LRESULT(1);
+                    }
+                } else {
+                    crate::log_debug!("HOOKS", "Shortcut auto-repeat suppressed for VK 0x{:X}", vk);
                 }
             }
         }
@@ -218,6 +249,13 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 }
             }
         } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+            // 快捷键去重状态复位：键已抬起，下一次按下应重新参与匹配
+            {
+                let mut held = SHORTCUT_HELD.lock();
+                if matches!(*held, Some((held_vk, _)) if held_vk == vk as u32) {
+                    *held = None;
+                }
+            }
             if vk == VK_CAPITAL.0 {
                 CAPS_PHYSICALLY_DOWN.store(false, Ordering::SeqCst);
             } else if vk == VK_NUMLOCK.0 {
