@@ -85,6 +85,7 @@ impl EcBridge {
                 wmi_ec::ADDR_MAIN_FAN_RPM_B2,         // CPU Fan RPM Low
                 wmi_ec::ADDR_SECOND_FAN_RPM_B1,       // GPU Fan RPM High
                 wmi_ec::ADDR_SECOND_FAN_RPM_B2,       // GPU Fan RPM Low
+                wmi_ec::ADDR_AP_OEM_BYTE,             // APExist heartbeat bit (same batch, no extra handle open)
             ];
 
             loop {
@@ -110,7 +111,7 @@ impl EcBridge {
                 }
 
                 if let Some(bytes) = wmi_ec::wmi_batch_read_ec(&register_list) {
-                    if bytes.len() == 8 {
+                    if bytes.len() == 9 {
                         let raw_fan_clamp = bytes[0];
                         let raw_mode = bytes[1];
                         let bat_mode_byte = bytes[2];
@@ -119,6 +120,7 @@ impl EcBridge {
                         let cpu_rpm_low = bytes[5] as u16;
                         let gpu_rpm_high = bytes[6] as u16;
                         let gpu_rpm_low = bytes[7] as u16;
+                        let ap_oem = bytes[8];
 
                         let now = Instant::now();
                         let mut c = cache_for_poller.lock();
@@ -203,13 +205,11 @@ impl EcBridge {
                                 }
                             }
                         }
-                    }
-                }
 
-                // Heartbeat: ensure APExist is maintained continuously
-                if let Some(val) = wmi_ec::wmi_read_ec(wmi_ec::ADDR_AP_OEM_BYTE) {
-                    if (val & 0x01) == 0 {
-                        let _ = wmi_ec::wmi_write_ec(wmi_ec::ADDR_AP_OEM_BYTE, val | 0x01);
+                        // Heartbeat: ensure APExist is maintained continuously
+                        if (ap_oem & 0x01) == 0 {
+                            let _ = wmi_ec::wmi_write_ec(wmi_ec::ADDR_AP_OEM_BYTE, ap_oem | 0x01);
+                        }
                     }
                 }
 

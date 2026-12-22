@@ -64,11 +64,12 @@ pub fn start_idle_watcher(mgr_ref: &Arc<IteLightingManager>) {
 
 /// Watchdog: If awake and in streamer mode, ensure streamer didn't abruptly exit from USB glitch or thread fault.
 fn check_streamer_watchdog(mgr: &IteLightingManager, watchdog_retries: &mut u32) {
-    if !mgr.has_keyboard_device() {
-        return;
-    }
+    // Check the configured engine first: hardware-MCU mode never needs HID device probing.
     let cfg = crate::system::config::load_config();
     if cfg.lighting.kb_engine != "streamer" {
+        return;
+    }
+    if !mgr.has_keyboard_device() {
         return;
     }
     let streamer = crate::driver::ite_streamer::get_global_streamer();

@@ -3,9 +3,11 @@ use windows::Win32::System::Power::{
     ES_SYSTEM_REQUIRED,
 };
 
-/// Start dedicated background watcher for Bluetooth, Wi-Fi, Camera, WinLock, and FnLock states
-/// Polls every 600ms (direct EC & WinRT in-process COM call, ~0.5ms execution, 0.0% CPU)
-/// and emits events to Tauri whenever external keyboard hotkeys or control center changes occur.
+/// Start dedicated background watcher for Bluetooth, Wi-Fi, Camera, WinLock, and FnLock states.
+/// Fast track: WinLock/FnLock EC batch-read every 100ms on legacy EC models (500ms when no EC
+/// switches/hotkeys exist or on ultrabooks); slow track: camera/radio/mic/power every ~600ms
+/// (gaming) or ~1s (ultrabook). Radio queries are cached for 3s and camera PnP uses an
+/// in-process SetupAPI call instead of spawning pnputil per tick.
 pub fn start_hardware_state_watcher(
     app: tauri::AppHandle,
     ec_bridge: std::sync::Arc<parking_lot::Mutex<crate::driver::ec_bridge::EcBridge>>,
@@ -65,6 +67,7 @@ pub fn start_hardware_state_watcher(
         let mut custom_trace_ticks: u32 = 0;
         let mut last_was_throttled = false;
         let mut tick_count: u32 = 0;
+        let mut last_color_check = std::time::Instant::now() - std::time::Duration::from_secs(5);
         let mut last_color_profiles: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
 
         #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -82,17 +85,32 @@ pub fn start_hardware_state_watcher(
                 continue;
             }
 
-            let loop_delay = if is_ultrabook {
-                std::time::Duration::from_millis(500)
+            let loop_delay_ms = if is_ultrabook {
+                500
+            } else if supports_legacy_ec_switches {
+                100
             } else {
-                std::time::Duration::from_millis(50)
+                500
             };
-            std::thread::sleep(loop_delay);
+            std::thread::sleep(std::time::Duration::from_millis(loop_delay_ms));
+
+            // Batch the two fast-track EC reads into one ACPIDriver handle open per tick.
+            let (ec_win_lock, ec_fn_lock) = if supports_legacy_ec_switches {
+                match crate::driver::wmi_ec::wmi_batch_read_ec(&[
+                    crate::driver::wmi_ec::ADDR_STATUS_BYTE,
+                    crate::driver::wmi_ec::ADDR_FN_LOCK,
+                ]) {
+                    Some(vals) if vals.len() == 2 => (Some(vals[0]), Some(vals[1])),
+                    _ => (None, None),
+                }
+            } else {
+                (None, None)
+            };
 
             // Fast Track: Watch Win Key Lock & Fn Lock for instantaneous, responsive keyboard hotkey reaction
             // 1. Win Key Lock (Instant OSD feedback & tracking with 180ms debounce to filter contact chatter)
             let current_win = if supports_legacy_ec_switches {
-                crate::driver::wmi_ec::wmi_read_ec(crate::driver::wmi_ec::ADDR_STATUS_BYTE)
+                ec_win_lock
                     .map(|val| (val & crate::driver::wmi_ec::STATUS_WINLOCK) != 0)
                     .unwrap_or_else(crate::system::hooks::is_win_key_locked)
             } else {
@@ -119,7 +137,7 @@ pub fn start_hardware_state_watcher(
 
             // 2. Fn Lock (Bit 4: 0x10 with 180ms debounce)
             if supports_legacy_ec_switches {
-                if let Some(val) = crate::driver::wmi_ec::wmi_read_ec(crate::driver::wmi_ec::ADDR_FN_LOCK) {
+                if let Some(val) = ec_fn_lock {
                     let current_fn = (val & 0x10) != 0;
                     if last_fn_lock != Some(current_fn) {
                         if last_fn_toggle_time.elapsed() >= std::time::Duration::from_millis(180) {
@@ -193,13 +211,13 @@ pub fn start_hardware_state_watcher(
 
             // Slow Track: Heavy peripherals (Bluetooth, Wi-Fi, Camera, Mic, AC/DC)
             tick_count = tick_count.wrapping_add(1);
-            let slow_mod = if is_ultrabook { 2 } else { 12 };
+            let slow_mod = if is_ultrabook { 2 } else if supports_legacy_ec_switches { 6 } else { 2 };
             if tick_count % slow_mod != 0 {
                 continue;
             }
 
-            // 1. Watch Bluetooth
-            if let Some(current_bt) = super::radio::get_native_bluetooth_radio_state() {
+            // 1. Watch Bluetooth (cached 3s to avoid WinRT COM queries every tick)
+            if let Some(current_bt) = super::radio::get_realtime_bluetooth_state() {
                 if last_bt != Some(current_bt) {
                     crate::log_info!("DEVICE_SWITCH", "External Bluetooth state change: {:?} -> {}", last_bt, current_bt);
                     last_bt = Some(current_bt);
@@ -214,8 +232,8 @@ pub fn start_hardware_state_watcher(
                 }
             }
 
-            // 2. Watch Wi-Fi
-            if let Some(current_wifi) = super::radio::get_realtime_wifi_state() {
+            // 2. Watch Wi-Fi (cached 3s; falls back to netsh only on cache miss)
+            if let Some(current_wifi) = super::radio::get_realtime_wifi_state_cached() {
                 if last_wifi != Some(current_wifi) {
                     crate::log_info!("DEVICE_SWITCH", "External Wi-Fi state change: {:?} -> {}", last_wifi, current_wifi);
                     last_wifi = Some(current_wifi);
@@ -552,8 +570,9 @@ pub fn start_hardware_state_watcher(
                 last_was_throttled = false;
             }
 
-            // 9. Watch Windows Color Management / Active ICM Profile Changes (every ~1.2s)
-            if tick_count % 24 == 0 {
+            // 9. Watch Windows Color Management / Active ICM Profile Changes (every 5s)
+            if last_color_check.elapsed() >= std::time::Duration::from_secs(5) {
+                last_color_check = std::time::Instant::now();
                 let monitors = crate::system::display::get_all_monitors();
                 let cfg = crate::system::color_calibration::load_calibration_config();
                 let mut changed = false;

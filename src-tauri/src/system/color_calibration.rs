@@ -9,6 +9,8 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use parking_lot::RwLock;
 use windows::Win32::Graphics::Gdi::HDC;
 
 #[repr(C)]
@@ -128,16 +130,28 @@ pub fn get_calibration_config_path() -> PathBuf {
     crate::system::config::get_config_dir().join("color_calibration.json")
 }
 
+static CALIBRATION_CONFIG_CACHE: LazyLock<RwLock<Option<ColorCalibrationConfig>>> =
+    LazyLock::new(|| RwLock::new(None));
+
 pub fn load_calibration_config() -> ColorCalibrationConfig {
-    let path = get_calibration_config_path();
-    if path.exists() {
-        if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<ColorCalibrationConfig>(&content) {
-                return cfg;
-            }
-        }
+    if let Some(cfg) = CALIBRATION_CONFIG_CACHE.read().as_ref() {
+        return cfg.clone();
     }
-    ColorCalibrationConfig::default()
+    let mut guard = CALIBRATION_CONFIG_CACHE.write();
+    if let Some(cfg) = guard.as_ref() {
+        return cfg.clone();
+    }
+    let path = get_calibration_config_path();
+    let cfg = if path.exists() {
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|content| serde_json::from_str::<ColorCalibrationConfig>(&content).ok())
+            .unwrap_or_default()
+    } else {
+        ColorCalibrationConfig::default()
+    };
+    *guard = Some(cfg.clone());
+    cfg
 }
 
 pub fn save_calibration_config(cfg: &ColorCalibrationConfig) {
@@ -145,6 +159,7 @@ pub fn save_calibration_config(cfg: &ColorCalibrationConfig) {
     if let Ok(json) = serde_json::to_string_pretty(cfg) {
         let _ = fs::write(path, json);
     }
+    *CALIBRATION_CONFIG_CACHE.write() = Some(cfg.clone());
 }
 
 /// Generate linear identity gamma ramp (0..65535, 100% native uncalibrated screen output)

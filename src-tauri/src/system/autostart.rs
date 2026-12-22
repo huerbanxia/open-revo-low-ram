@@ -1,6 +1,9 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use parking_lot::Mutex;
 use windows::core::{w, PCWSTR};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, HKEY_CURRENT_USER, KEY_SET_VALUE, HKEY,
@@ -8,11 +11,23 @@ use windows::Win32::System::Registry::{
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const TASK_NAME: &str = "OpenRevo";
+const AUTOSTART_CACHE_TTL: Duration = Duration::from_secs(60);
 const LEGACY_SUB_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const LEGACY_VALUE_NAME: PCWSTR = w!("OpenRevo");
 
-/// Checks whether the OpenRevo scheduled task exists in Windows Task Scheduler.
-pub fn is_autostart_enabled() -> bool {
+// Telemetry calls is_autostart_enabled() every 1.5s while the panel/widgets are active.
+// Cache the schtasks query so we do not spawn a child process on every tick.
+static AUTOSTART_CACHE: OnceLock<Mutex<Option<(bool, Instant)>>> = OnceLock::new();
+
+fn autostart_cache() -> &'static Mutex<Option<(bool, Instant)>> {
+    AUTOSTART_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn invalidate_autostart_cache() {
+    *autostart_cache().lock() = None;
+}
+
+fn query_scheduled_task_exists() -> bool {
     let output = Command::new("schtasks")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["/query", "/tn", TASK_NAME])
@@ -24,6 +39,20 @@ pub fn is_autostart_enabled() -> bool {
         }
     }
     false
+}
+
+/// Checks whether the OpenRevo scheduled task exists in Windows Task Scheduler.
+/// Result is cached for 60s; set_autostart_enabled() invalidates the cache.
+pub fn is_autostart_enabled() -> bool {
+    let mut guard = autostart_cache().lock();
+    if let Some((value, checked_at)) = *guard {
+        if checked_at.elapsed() < AUTOSTART_CACHE_TTL {
+            return value;
+        }
+    }
+    let value = query_scheduled_task_exists();
+    *guard = Some((value, Instant::now()));
+    value
 }
 
 /// Extracts the registered executable path from the OpenRevo scheduled task XML, if it exists.
@@ -239,6 +268,7 @@ r#"<?xml version="1.0" encoding="UTF-16"?>
             }
         };
 
+        invalidate_autostart_cache();
         if success {
             Ok(true)
         } else {
@@ -249,6 +279,7 @@ r#"<?xml version="1.0" encoding="UTF-16"?>
             .creation_flags(CREATE_NO_WINDOW)
             .args(["/delete", "/f", "/tn", TASK_NAME])
             .status();
+        invalidate_autostart_cache();
         Ok(false)
     }
 }

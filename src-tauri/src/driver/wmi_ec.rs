@@ -208,6 +208,7 @@ pub fn raw_driver_batch_read_ec(addrs: &[u16]) -> Option<Vec<u8>> {
             );
             if h != -1 && h != 0 {
                 let mut results = Vec::with_capacity(addrs.len());
+                let mut all_ok = true;
                 for &addr in addrs {
                     let in_buf: [u32; 1] = [addr as u32];
                     let mut out_buf: u32 = 0;
@@ -225,11 +226,15 @@ pub fn raw_driver_batch_read_ec(addrs: &[u16]) -> Option<Vec<u8>> {
                     if ok != 0 {
                         results.push((out_buf & 0xFF) as u8);
                     } else {
-                        results.push(0);
+                        // Partial failures must not be mistaken for real zero register values.
+                        all_ok = false;
+                        break;
                     }
                 }
                 CloseHandle(h as *mut _);
-                return Some(results);
+                if all_ok {
+                    return Some(results);
+                }
             }
         }
     }

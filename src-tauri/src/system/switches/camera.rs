@@ -1,5 +1,3 @@
-use std::os::windows::process::CommandExt;
-use std::process::Command;
 use windows::core::w;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -7,8 +5,13 @@ use windows::Win32::System::Registry::{
     KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ,
     HKEY, REG_OPTION_NON_VOLATILE,
 };
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+use parking_lot::Mutex;
 
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+const CAMERA_PNP_CACHE_TTL: Duration = Duration::from_secs(3);
+static CAMERA_PNP_CACHE: LazyLock<Mutex<Option<(Option<bool>, Instant)>>> =
+    LazyLock::new(|| Mutex::new(None));
 
 /// Read Windows Camera Group Policy (HKLM\SOFTWARE\Policies\Microsoft\Camera\AllowCamera)
 pub fn read_camera_policy_registry() -> Option<bool> {
@@ -67,32 +70,60 @@ pub fn write_camera_policy_registry(enable: bool) {
     }
 }
 
-/// Check camera hardware device status via Windows PnP utility (~10ms)
+/// Check camera hardware device status in-process via SetupAPI (no child process / disk IO).
+/// Replaces the old per-poll `pnputil.exe` spawn: returns Some(true) if any present Camera-class
+/// devnode is started (DN_STARTED), Some(false) if present but none started, None if no device.
 pub fn get_camera_pnp_status() -> Option<bool> {
-    let output = Command::new("pnputil")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["/enum-devices", "/class", "Camera", "/connected"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut found_any = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("Status:") {
-            found_any = true;
-            if trimmed.contains("Started") {
-                return Some(true);
-            }
+    if let Some((cached, checked_at)) = *CAMERA_PNP_CACHE.lock() {
+        if checked_at.elapsed() < CAMERA_PNP_CACHE_TTL {
+            return cached;
         }
     }
-    if found_any {
-        Some(false)
-    } else {
-        None
-    }
+
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_Get_DevNode_Status, CM_DEVNODE_STATUS_FLAGS, CM_PROB, DIGCF_PRESENT, DN_STARTED,
+        GUID_DEVCLASS_CAMERA, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
+        SetupDiGetClassDevsW,
+    };
+    let result = unsafe {
+        match SetupDiGetClassDevsW(
+            Some(&GUID_DEVCLASS_CAMERA),
+            windows::core::PCWSTR::null(),
+            None,
+            DIGCF_PRESENT,
+        ) {
+            Ok(devs) => {
+                let mut found_any = false;
+                let mut started_any = false;
+                let mut index = 0u32;
+                loop {
+                    let mut info = SP_DEVINFO_DATA::default();
+                    info.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+                    if SetupDiEnumDeviceInfo(devs, index, &mut info).is_err() {
+                        break;
+                    }
+                    found_any = true;
+                    let mut status = CM_DEVNODE_STATUS_FLAGS(0);
+                    let mut problem = CM_PROB(0);
+                    if CM_Get_DevNode_Status(&mut status, &mut problem, info.DevInst, 0).0 == 0
+                        && (status.0 & DN_STARTED.0) != 0
+                    {
+                        started_any = true;
+                    }
+                    index += 1;
+                }
+                let _ = SetupDiDestroyDeviceInfoList(devs);
+                if found_any {
+                    Some(started_any)
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        }
+    };
+    *CAMERA_PNP_CACHE.lock() = Some((result, Instant::now()));
+    result
 }
 
 /// Read Windows Camera Privacy access state (HKCU / HKLM ConsentStore\webcam)

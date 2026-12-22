@@ -704,9 +704,26 @@ impl GpuBridge {
 
             let mut consecutive_failures: u32 = 0;
             loop {
+                // Background idle: no UI/subscriber needs GPU telemetry. Do NOT spawn nvidia-smi
+                // (each spawn loads NVML and causes ~1-2MB disk IO spike). Just park briefly and re-check.
+                if !crate::system::telemetry::is_telemetry_active()
+                    || !crate::system::telemetry::should_query_gpu()
+                {
+                    consecutive_failures = 0;
+                    thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+
                 // 自适应休眠避让：若连续查询失败或独显休眠，自适应拉长休眠时间至 4000ms，避免冲击 D3Cold 驱动
                 let sleep_ms = if consecutive_failures > 1 { 4000 } else { 1500 };
                 thread::sleep(Duration::from_millis(sleep_ms));
+
+                // Re-check after the sleep: panel may have been closed while sleeping.
+                if !crate::system::telemetry::is_telemetry_active()
+                    || !crate::system::telemetry::should_query_gpu()
+                {
+                    continue;
+                }
 
                 // Execute nvidia-smi with CREATE_NO_WINDOW for real-time telemetry
                 let output = Command::new("nvidia-smi")

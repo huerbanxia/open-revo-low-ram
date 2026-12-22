@@ -1,16 +1,32 @@
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+const RADIO_STATE_TTL_SECS: u64 = 3;
 
 pub static LAST_BT_CHECK: AtomicU64 = AtomicU64::new(0);
 pub static LAST_BT_STATE: AtomicBool = AtomicBool::new(true);
 
+// Wi-Fi cache: 0 = unknown, 1 = on, 2 = off. Avoids re-querying WinRT Radio every watcher tick.
+static LAST_WIFI_CHECK: AtomicU64 = AtomicU64::new(0);
+static LAST_WIFI_STATE: AtomicU8 = AtomicU8::new(0);
+
 pub fn record_bluetooth_state(enable: bool) {
     LAST_BT_STATE.store(enable, Ordering::Relaxed);
     LAST_BT_CHECK.store(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        Ordering::Relaxed,
+    );
+}
+
+pub fn record_wifi_state(enable: bool) {
+    LAST_WIFI_STATE.store(if enable { 1 } else { 2 }, Ordering::Relaxed);
+    LAST_WIFI_CHECK.store(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -61,6 +77,9 @@ pub fn set_native_bluetooth_radio_state(enable: bool) -> bool {
             }
         }
     }
+    if found {
+        record_bluetooth_state(enable);
+    }
     found
 }
 
@@ -72,7 +91,7 @@ pub fn get_realtime_bluetooth_state() -> Option<bool> {
         .as_secs();
 
     let last = LAST_BT_CHECK.load(Ordering::Relaxed);
-    if now.saturating_sub(last) < 3 {
+    if now.saturating_sub(last) < RADIO_STATE_TTL_SECS {
         return Some(LAST_BT_STATE.load(Ordering::Relaxed));
     }
 
@@ -127,6 +146,9 @@ pub fn set_wifi_radio_state_native(enable: bool) -> bool {
             }
         }
     }
+    if found {
+        record_wifi_state(enable);
+    }
     found
 }
 
@@ -160,6 +182,32 @@ pub fn get_realtime_wifi_state() -> Option<bool> {
         }
     }
     None
+}
+
+/// Cached Wi-Fi radio state (3s TTL) for the background watcher, avoiding a WinRT/netsh
+/// query on every polling tick.
+pub fn get_realtime_wifi_state_cached() -> Option<bool> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let last = LAST_WIFI_CHECK.load(Ordering::Relaxed);
+    let cached = LAST_WIFI_STATE.load(Ordering::Relaxed);
+    if cached != 0 && now.saturating_sub(last) < RADIO_STATE_TTL_SECS {
+        return Some(cached == 1);
+    }
+
+    if let Some(state) = get_realtime_wifi_state() {
+        record_wifi_state(state);
+        return Some(state);
+    }
+
+    if cached != 0 {
+        Some(cached == 1)
+    } else {
+        None
+    }
 }
 
 /// Auto-detect Wi-Fi/WLAN adapter name dynamically via netsh (5ms, zero PowerShell)

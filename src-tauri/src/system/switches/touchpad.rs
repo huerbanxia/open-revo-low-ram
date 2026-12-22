@@ -135,8 +135,13 @@ pub fn start_touchpad_listener(app: tauri::AppHandle) {
                     break;
                 }
 
-                // Block thread until registry changes (0% CPU, wakes within <1ms of Fn+F5 toggle)
-                let _ = unsafe { WaitForSingleObject(event_handle, 2000) };
+                // Block thread until registry changes (0% CPU, wakes within <1ms of Fn+F5 toggle).
+                // On timeout do NOT re-read the registry: the initial snapshot is already known and
+                // a 2s periodic read was pure background registry IO.
+                let wait_res = unsafe { WaitForSingleObject(event_handle, 2000) };
+                if wait_res != windows::Win32::Foundation::WAIT_OBJECT_0 {
+                    continue;
+                }
 
                 let current_state = read_ptp_registry_enabled();
                 if let Some(new_state) = current_state {

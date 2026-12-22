@@ -2,6 +2,29 @@ use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use parking_lot::Mutex;
+
+// Telemetry refreshes OEM status every 1.5s; cache the relatively expensive scans.
+const OEM_SERVICE_CACHE_TTL: Duration = Duration::from_secs(5);
+const OEM_INSTALLED_CACHE_TTL: Duration = Duration::from_secs(60);
+
+static OEM_SERVICE_CACHE: OnceLock<Mutex<Option<(bool, Instant)>>> = OnceLock::new();
+static OEM_INSTALLED_CACHE: OnceLock<Mutex<Option<(bool, Instant)>>> = OnceLock::new();
+
+fn oem_service_cache() -> &'static Mutex<Option<(bool, Instant)>> {
+    OEM_SERVICE_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn oem_installed_cache() -> &'static Mutex<Option<(bool, Instant)>> {
+    OEM_INSTALLED_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn invalidate_oem_caches() {
+    *oem_service_cache().lock() = None;
+    *oem_installed_cache().lock() = None;
+}
 
 /// Check if official Mechrevo/Uniwill background processes are actively running.
 /// We check every companion process (including GCUService, GCUBridge, AiStoneService, etc.).
@@ -85,6 +108,18 @@ pub fn kill_oem_processes_native() -> usize {
 /// If even ONE of them is still running (e.g., user disabled GCUService with Huorong but GCUBridge is still active),
 /// this returns true so the user is given the option to take over and stop it!
 pub fn is_oem_service_running() -> bool {
+    let mut guard = oem_service_cache().lock();
+    if let Some((value, checked_at)) = *guard {
+        if checked_at.elapsed() < OEM_SERVICE_CACHE_TTL {
+            return value;
+        }
+    }
+    let value = query_oem_service_running();
+    *guard = Some((value, Instant::now()));
+    value
+}
+
+fn query_oem_service_running() -> bool {
     unsafe {
         if let Ok(handle) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
             if handle == INVALID_HANDLE_VALUE {
@@ -124,6 +159,18 @@ pub fn is_oem_service_running() -> bool {
 /// If the machine has NEVER installed official software (clean Windows install), this returns false
 /// and the "接管/恢复官方控制台" button will be completely hidden from the UI!
 pub fn is_oem_installed() -> bool {
+    let mut guard = oem_installed_cache().lock();
+    if let Some((value, checked_at)) = *guard {
+        if checked_at.elapsed() < OEM_INSTALLED_CACHE_TTL {
+            return value;
+        }
+    }
+    let value = query_oem_installed();
+    *guard = Some((value, Instant::now()));
+    value
+}
+
+fn query_oem_installed() -> bool {
     use std::path::Path;
     use windows::core::HSTRING;
     use windows::Win32::System::Registry::{

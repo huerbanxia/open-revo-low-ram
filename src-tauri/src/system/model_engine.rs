@@ -574,8 +574,32 @@ pub fn get_active_alias() -> String {
     full_name
 }
 
-/// Load model profiles from %APPDATA%\OpenRevo\models.json (creates file if missing, keeps mine: true at index 0)
+// In-memory cache for models.json (~170KB). Without this, every active_contract()/alias lookup
+// re-reads and re-parses the file (the lighting watchdog used to trigger it every 500ms).
+static MODEL_PROFILES_CACHE: std::sync::LazyLock<parking_lot::RwLock<Option<Vec<ModelProfile>>>> =
+    std::sync::LazyLock::new(|| parking_lot::RwLock::new(None));
+
+/// Drop the cached profiles so the next load re-reads models.json from disk.
+pub fn invalidate_model_profiles_cache() {
+    *MODEL_PROFILES_CACHE.write() = None;
+}
+
+/// Load model profiles from %APPDATA%\OpenRevo\models.json (creates file if missing, keeps mine: true at index 0).
+/// Result is cached in memory; call invalidate_model_profiles_cache() after external file edits.
 pub fn load_model_profiles() -> Vec<ModelProfile> {
+    if let Some(cached) = MODEL_PROFILES_CACHE.read().as_ref() {
+        return cached.clone();
+    }
+    let mut guard = MODEL_PROFILES_CACHE.write();
+    if let Some(cached) = guard.as_ref() {
+        return cached.clone();
+    }
+    let profiles = load_model_profiles_from_disk();
+    *guard = Some(profiles.clone());
+    profiles
+}
+
+fn load_model_profiles_from_disk() -> Vec<ModelProfile> {
     let path = get_models_file_path();
     let mut profiles = if !path.exists() {
         get_builtin_profiles()
@@ -629,7 +653,8 @@ pub fn load_model_profiles() -> Vec<ModelProfile> {
 pub fn save_model_profiles(profiles: &[ModelProfile]) -> Result<(), String> {
     let path = get_models_file_path();
     let json = serde_json::to_string_pretty(profiles).map_err(|e| e.to_string())?;
-    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    std::fs::write(&path, &json).map_err(|e| e.to_string())?;
+    *MODEL_PROFILES_CACHE.write() = Some(profiles.to_vec());
     Ok(())
 }
 
